@@ -51,6 +51,9 @@ Open http://localhost:7860 in your browser.
 Web_AI_Tool/
 ├── app.py                 # Main application (UI + pipelines)
 ├── prompts.py             # All AI prompt templates
+├── daily_brief.py         # Scheduled daily market brief by email
+├── daily_brief.example.toml  # Its settings template; copy to daily_brief.toml
+├── econ_calendar.py       # Event calendar + importance tiers
 ├── requirements.txt       # Python dependencies
 ├── outputs/               # Generated PPTX/PDF files
 │   └── .img_cache/        # Downloaded article images
@@ -118,6 +121,34 @@ You can verify cookie isolation by running:
 ```bash
 python test_cookie_sandbox.py
 ```
+
+## Daily Market Brief (scheduled email)
+
+`daily_brief.py` sends one email per day: the calendar of market-moving events plus a news digest.
+
+```bash
+.venv/bin/python daily_brief.py --dry-run     # build it now, write outputs/daily_brief_<date>.html, send nothing
+.venv/bin/python daily_brief.py               # build it now and send
+.venv/bin/python daily_brief.py --install     # install the launchd job (daily at [schedule].time_et)
+.venv/bin/python daily_brief.py --uninstall
+.venv/bin/python -m unittest test_daily_brief
+```
+
+What is in the mail:
+
+| Part | Source | Needs the model |
+|------|--------|-----------------|
+| Today, latest results, next 14 days in detail, weeks 3-4 as a short "worth noting" list (nothing beyond 4 weeks) | `econ_calendar.py`: Fed, BEA, Treasury, Nasdaq and ForexFactory calendars, watchlist earnings dates, options expiry | no |
+| Market read, what to watch | the research pipeline on a topic built from that calendar and the themes in `daily_brief.toml`, summarized by the local model | yes |
+| Past 7 days | the regime call and stories of the previous briefs (`.daily_brief_history.json`), so one mail carries the week | no |
+| Run health | sites that blocked the crawl, sites and calendar sources that failed | no |
+
+- **Importance tiers** live in `RULES` in `econ_calendar.py`: T1 = FOMC, CPI, jobs report, PCE, GDP; T2 = PPI, retail sales, ISM, JOLTS, claims, FOMC minutes, the Fed Chair, long Treasury auctions, OPEC, watchlist earnings, holidays; T3 = minor (today only).
+- **Blocked sites**: a scheduled run cannot solve a human check, so a site that refuses the crawler is listed in a banner at the top of the mail and counted in the subject (`[2 sites blocked] ...`).
+- **Missed days**: when no brief was written for a day or more (Mac off), the next run widens its crawl to the gap (up to a week) and says so in the mail.
+- **If the model or the crawl fails** the calendar is still sent, with the reason in the mail.
+- **Settings**: copy `daily_brief.example.toml` to `daily_brief.toml` (not tracked; time, recipient, sites, themes, watchlist). The mail goes out through `[email].relay` (an outbox folder on a host reached by ssh) or, with a `.smtp.env` file, directly by SMTP.
+- **Schedule**: launchd fires at the local times that equal `time_et` in New York winter and summer time; the job sends once per New York day and catches up for `catch_up_hours` if the Mac was asleep. Log: `.daily_brief.log`.
 
 ## Supported AI Providers
 

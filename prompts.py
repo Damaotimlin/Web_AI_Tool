@@ -187,3 +187,68 @@ Return ONLY valid JSON, no markdown:
   {{"topic": "Brief topic name", "articles": [0, 2, 5], "summary": "What these articles share"}}
 ]
 """
+
+
+# ── Daily brief (daily_brief.py) ─────────────────────────────────────────────
+
+def brief_topic(today: str, weekday: str, events_text: str, themes: list[str], since: str = "") -> str:
+    """The research topic of the scheduled daily brief. events_text is the published calendar
+    (dates never come from the model), themes are the standing topics from daily_brief.toml."""
+    theme_lines = "\n".join(f"- {t}" for t in themes)
+    # since: the day of the last brief when days were missed; the crawl then also wants the news of the gap.
+    window = (f"Cover everything since {since}: no brief was written in between, so the main developments of each missed day matter, not only today's."
+              if since else "Newest first; ignore anything older than a few days.")
+    return f"""Today: {today} ({weekday}), New York date.
+You are a macro strategist preparing a daily market brief for a US stock index trader.
+
+Scheduled events (official calendars):
+{events_text}
+
+Find the news that will most move the US stock market, Treasury yields and the dollar over the next two weeks:
+1) Previews of, expectations for and reactions to the scheduled events above (consensus, positioning, what a hot or cold number would mean)
+2) Standing themes:
+{theme_lines}
+3) Unscheduled shocks: anything that changes the outlook for growth, inflation, interest rates or liquidity
+
+Rank by market impact. {window} Ignore company gossip, personal finance tips and opinion pieces without new information."""
+
+
+def brief_article_note(topic: str, title: str, content: str) -> str:
+    return f"""You are preparing notes for a daily market brief.
+
+Brief focus:
+{topic}
+
+Article title: {title}
+Article text (excerpt):
+{content}
+
+Write a note about this article. Use ONLY facts and numbers that appear in the text above.
+Return ONLY valid JSON, no markdown:
+{{"relevant": true or false,
+  "what": "<2-3 sentences: what happened or what is expected, with the specific numbers and dates from the text>",
+  "why": "<1-2 sentences: the transmission to stocks / yields / dollar>",
+  "kind": "fact" or "forecast" or "opinion"}}"""
+
+
+def brief_synthesis(today: str, events_text: str, notes_text: str, language: str) -> str:
+    return f"""You are a macro strategist writing today's market brief ({today}, New York date) for a US stock index trader.
+
+Scheduled events (official calendar; use these dates and times exactly, do not add other dates):
+{events_text}
+
+Notes from today's articles (numbered):
+{notes_text}
+
+Write the brief in {language}. Rules:
+- Use ONLY information from the notes and the calendar. Do not invent numbers, dates, quotes or events.
+- Mark forecasts and opinions as such, e.g. "(forecast)", "(analyst view)". Never state a forecast as a fact.
+- Merge notes about the same story. At most 5 stories, the most market-moving first.
+- "sources" lists the note numbers a story is based on.
+- "watch": for each of the next important scheduled events that the notes say something about, what the market expects and what a surprise in either direction would do. Leave it empty if the notes say nothing about them.
+
+Return ONLY valid JSON, no markdown:
+{{"regime": "risk-on" or "risk-off" or "mixed",
+  "regime_reason": "<1-2 sentences>",
+  "stories": [{{"headline": "<short>", "what": "<what changed, with numbers>", "chain": "<cause -> effect -> market>", "impact": "<direction for stocks, yields, dollar>", "direction": "risk-on" or "risk-off" or "neutral", "sources": [1, 2]}}],
+  "watch": [{{"event": "<event name and date from the calendar>", "expectation": "<what is expected>", "if_surprise": "<what a hot / cold or hawkish / dovish outcome would do>"}}]}}"""

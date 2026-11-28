@@ -1,0 +1,56 @@
+# Settings of the scheduled daily market brief (daily_brief.py). Read at every run.
+# Copy this file to daily_brief.toml (not tracked) and fill in the [email] section.
+
+[schedule]
+time_et = "07:00"        # New York time: before the 08:30 data releases and the 09:30 open
+catch_up_hours = 6       # if the Mac was asleep or off at that time, still send up to this late
+days = "all"             # all | weekdays   (New York weekdays)
+
+[email]
+to = ["you@example.com"]
+from = "Market Brief <brief@example.com>"
+# The mail is handed to the notify service on the server (it holds the SMTP login): the .eml file
+# is copied into its outbox over ssh and goes out on its next pass (within a minute).
+relay = ""                # "host:/path/to/outbox" (an ssh host and the folder a mail service sends from), or empty
+# Without the server: put NOTIFY_SMTP_HOST / _PORT / _USER / _PASSWORD into .smtp.env next to this
+# file (chmod 600) and it is sent from this Mac instead.
+
+[calendar]
+horizon_days = 14        # the detailed list: every tier 1-2 event with its numbers
+far_days = 28            # weeks 3-4 as a short "worth noting" list: top-tier events, FOMC minutes, holidays, earnings.
+                         # Nothing beyond this is shown.
+# Earnings dates of these tickers are added to the calendar.
+watchlist = ["NVDA", "TSM", "GOOG", "GOOGL", "META", "AMZN", "MSFT", "AAPL", "TSLA", "ORCL", "INTC",
+             "AVGO", "AMD", "MU", "COHR", "LITE", "BRK.B"]
+
+[research]
+enabled = true           # false = calendar only, no crawl and no language model
+provider_url = "http://localhost:1234"   # LM Studio
+model = "auto"           # auto = the tool's usual extraction / refinement routing
+language = "English"     # language of the written part
+crawl_depth = 1          # 1 standard, 2 deep, 3 very deep (much slower)
+max_articles = 12        # articles the model reads and scores
+digest_articles = 8      # the best of those go into the brief
+max_minutes = 45         # the crawl is stopped after this long; the calendar is sent regardless
+sites = [
+    "https://www.cnbc.com/economy/",
+    "https://www.cnbc.com/markets/",
+    "https://finance.yahoo.com",
+    "https://www.marketwatch.com",
+    "https://www.wsj.com",
+    "https://www.reuters.com",
+    "https://apnews.com/business",
+    "https://www.bbc.com/news/business",
+    "https://www.federalreserve.gov/newsevents/pressreleases.htm",
+]
+# Search engines (duckduckgo.com, bing.com) can be listed too, but on 2026-11-27 both returned
+# nothing to the crawler (Bing answers with a challenge page).
+# Standing themes, searched every day next to the scheduled events.
+themes = [
+    "Federal Reserve policy path: rate cut / hike odds, Fed speakers, balance sheet, the Chair",
+    "Inflation and labour market trend: CPI, PCE, payrolls, wages, jobless claims",
+    "Treasury yields, auctions, the dollar, credit stress and liquidity",
+    "Fiscal and political risk: government shutdown, debt ceiling, tariffs and trade policy",
+    "Oil and geopolitics: Middle East, OPEC, shipping and supply chain disruptions",
+    "AI and semiconductor capital spending, megacap earnings and guidance, export controls",
+]

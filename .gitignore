@@ -31,3 +31,12 @@ test_cookie_sandbox.py
 
 # Outputs
 outputs/
+
+# Daily brief runtime files
+.calendar_cache/
+.daily_brief_state.json
+.daily_brief.log
+.smtp.env
+.daily_brief_history.json
+.daily_brief.lock
+daily_brief.toml
