@@ -114,16 +114,16 @@ def set_provider_base(base_url: str):
     global _active_provider_base
     _active_provider_base = base_url.rstrip("/")
 PREFERRED_MODELS = [
-    "qwen3.5-35b-a3b",
-    "qwen3.5-27b-claude-4.6-opus-reasoning-distilled",
+    "qwen4-35b-a3b",                             # knowledge + vision (default)
+    "mistral-small-3.2-24b-instruct-2506-mlx",  # neutral / unbiased
 ]
 
 # 2-stage pipeline model routing:
 #   Stage 1 (Extraction): fast bulk work — keywords, filtering, scoring
 #   Stage 2 (Refinement): quality work — summaries, slides, translation
 # Patterns are matched case-insensitively against available model IDs.
-EXTRACTION_MODEL_PATTERN = "35b-a3b"
-REFINEMENT_MODEL_PATTERN = "27b-claude"
+EXTRACTION_MODEL_PATTERN = "35b-a3b"   # Stage 1: bulk extraction → Qwen 35B
+REFINEMENT_MODEL_PATTERN = "mistral"   # Stage 2: final article → unbiased Mistral
 
 
 def pick_stage_model(stage: str, available: list[str], fallback: str = "") -> str:
@@ -153,7 +153,7 @@ def pick_stage_model(stage: str, available: list[str], fallback: str = "") -> st
         if pattern.lower() in mid.lower():
             return mid
 
-    # Fallback: prefer refinement model (27B) > extraction model > first available
+    # Fallback: prefer refinement model (Mistral) > extraction model > first available
     for mid in available:
         if REFINEMENT_MODEL_PATTERN.lower() in mid.lower():
             return mid
