@@ -405,7 +405,7 @@ def _label_pairs(details: list[dict]) -> None:
     for d in details:
         names.setdefault(d["name"].lower(), []).append(d)
     for name, pair in names.items():
-        if len(pair) != 2 or not re.search(r"cpi|pce|ppi", name):
+        if len(pair) != 2 or not re.search(r"cpi|pce|ppi|hourly earnings", name):
             continue
         try:
             vals = [abs(float((d["previous"] or d["forecast"]).rstrip("%"))) for d in pair]

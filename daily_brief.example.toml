@@ -32,6 +32,7 @@ crawl_depth = 1          # 1 standard, 2 deep, 3 very deep (much slower)
 max_articles = 12        # articles the model reads and scores
 digest_articles = 8      # the best of those go into the brief
 max_minutes = 45         # the crawl is stopped after this long; the calendar is sent regardless
+article_chars = 6000     # how much of each article the model reads (was 3500)
 sites = [
     "https://www.cnbc.com/economy/",
     "https://www.cnbc.com/markets/",
@@ -53,4 +54,22 @@ themes = [
     "Fiscal and political risk: government shutdown, debt ceiling, tariffs and trade policy",
     "Oil and geopolitics: Middle East, OPEC, shipping and supply chain disruptions",
     "AI and semiconductor capital spending, megacap earnings and guidance, export controls",
+]
+
+# Second crawl: company and sector stories that are not on any calendar (earnings reactions, big single-stock
+# moves against the S&P 500, AI data-center build-outs or delays, chips, deals). Shown as "Market movers".
+[movers]
+enabled = true
+crawl_depth = 2          # 2 = also opens the sites' section pages (deeper, slower)
+max_articles = 14        # articles the model reads and scores
+digest_articles = 8      # the best of those become notes for the highlights
+max_minutes = 25         # this crawl is stopped after this long
+sites = [
+    "https://www.cnbc.com/markets/",
+    "https://www.cnbc.com/technology/",
+    "https://finance.yahoo.com",
+    "https://www.marketwatch.com",
+    "https://www.reuters.com/markets/",
+    "https://www.reuters.com/technology/",
+    "https://apnews.com/business",
 ]

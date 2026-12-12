@@ -224,9 +224,13 @@ Article text (excerpt):
 {content}
 
 Write a note about this article. Use ONLY facts and numbers that appear in the text above.
+Dates: write a date only the way the article text writes it. If the text says only a weekday or a relative
+day ("Tuesday", "next week", "last month"), repeat those words as they are; do not turn them into a
+calendar date and do not add a day number, month or year. The article may be days or weeks old, so do not
+work out its dates from today's date or from the scheduled events in the brief focus.
 Return ONLY valid JSON, no markdown:
 {{"relevant": true or false,
-  "what": "<2-3 sentences: what happened or what is expected, with the specific numbers and dates from the text>",
+  "what": "<2-3 sentences: what happened or what is expected, with the specific numbers from the text and its dates exactly as written there>",
   "why": "<1-2 sentences: the transmission to stocks / yields / dollar>",
   "kind": "fact" or "forecast" or "opinion"}}"""
 
@@ -252,3 +256,91 @@ Return ONLY valid JSON, no markdown:
   "regime_reason": "<1-2 sentences>",
   "stories": [{{"headline": "<short>", "what": "<what changed, with numbers>", "chain": "<cause -> effect -> market>", "impact": "<direction for stocks, yields, dollar>", "direction": "risk-on" or "risk-off" or "neutral", "sources": [1, 2]}}],
   "watch": [{{"event": "<event name and date from the calendar>", "expectation": "<what is expected>", "if_surprise": "<what a hot / cold or hawkish / dovish outcome would do>"}}]}}"""
+
+
+def brief_results_comment(released: str, upcoming: str, language: str) -> str:
+    """A short reading of data that was just released. released lists each indicator with its actual,
+    forecast and prior value and how the actual compares (worked out in code, not by the model)."""
+    return f"""You are a macro strategist. The following US data was just released:
+
+{released}
+
+Coming up (for context only):
+{upcoming}
+
+For each release (the lines ending with ":"; one comment per release, not per indicator), write 1-2 sentences in {language}: what the numbers say (hotter / cooler / stronger / weaker than expected) and what that means for Fed rate expectations, Treasury yields and US stocks. Then one sentence on what the releases mean together.
+
+Rules:
+- Use ONLY the numbers given above; do not add other data, dates or events.
+- The comparison after "->" is already worked out; do not contradict it. A large miss or beat (or a sign flip) matters more than a small one: say so.
+- This is interpretation, so write it as likely effects ("likely", "tends to"), not as facts about how markets moved.
+- Markets react to the surprise against the forecast, not to the level.
+- When a release has a "rate read (fixed):" line, copy that value into "rate_read" and write the comment to match it. It was worked out from the size and direction of each surprise; do not change it.
+  * "unchanged": say the result was expected (or the misses were too small to matter) and rate expectations are likely unchanged. You may mention the change from the prior as context, but do not say it moves expectations.
+  * "more hawkish" / "more dovish": explain why (hotter inflation or a stronger economy is hawkish; the opposite is dovish).
+- Without that line, decide rate_read yourself from the "surprise:" line the same way.
+  The comment must agree with its rate_read.
+
+Return ONLY valid JSON, no markdown:
+{{"releases": [{{"release": "<release name exactly as given, without the colon>",
+                "rate_read": "more hawkish" or "more dovish" or "unchanged" or "mixed",
+                "comment": "<1-2 sentences>"}}],
+  "overall": "<1 sentence>"}}"""
+
+
+def brief_movers_topic(today: str, weekday: str, watchlist: list[str], since: str = "") -> str:
+    """Second crawl of the daily brief: the company and sector stories that are not on any calendar."""
+    window = (f"Cover everything since {since}: no brief was written in between."
+              if since else "Only the last day or two; newest first.")
+    return f"""Today: {today} ({weekday}), New York date.
+You are an equity strategist picking today's market-moving company and sector stories for a US stock index trader.
+
+Find concrete stories that move individual stocks, sectors or the S&P 500 / Nasdaq, for example:
+- Earnings results and guidance with the stock's reaction (beat / miss, raised / cut outlook, after-hours move)
+- Big single-stock moves and why (upgrades / downgrades, deals, lawsuits, product news), and stocks that rose while the S&P 500 fell or the reverse
+- AI and data-center build-out: capex plans, power and chip supply, project delays or cancellations, financing
+- Semiconductors and export controls, megacap tech, mergers and acquisitions, IPOs, buybacks
+- How the market itself moved: index records, sell-offs, sector rotation, volatility
+Companies of special interest: {", ".join(watchlist)}.
+
+{window} Skip macro data previews (they are covered elsewhere), personal finance tips, and opinion pieces without new facts."""
+
+
+def brief_mover_note(topic: str, title: str, content: str) -> str:
+    return f"""You are preparing notes on company and market stories for a daily market brief.
+
+Brief focus:
+{topic}
+
+Article title: {title}
+Article text (excerpt):
+{content}
+
+Write a note about this article. Use ONLY facts and numbers that appear in the text above.
+Dates: write a date only the way the article text writes it; do not turn "Tuesday" or "last week" into a calendar date.
+Set "relevant" to false if the article has no concrete company, sector or market news.
+Return ONLY valid JSON, no markdown:
+{{"relevant": true or false,
+  "company": "<company name and ticker if given, or the sector / index>",
+  "what": "<2-3 sentences: what happened, with the specific numbers from the text (revenue, EPS, guidance, deal size, dates as written)>",
+  "move": "<the stock / index move the text reports, e.g. 'AVGO -4% after hours while the S&P 500 rose 0.3%'; empty if the text gives none>",
+  "why": "<1 sentence: why it matters for the sector or the wider market>",
+  "kind": "fact" or "forecast" or "opinion"}}"""
+
+
+def brief_movers_synthesis(today: str, notes_text: str, language: str) -> str:
+    return f"""You are an equity strategist writing today's "market movers" section ({today}, New York date) for a US stock index trader.
+
+Notes from today's articles (numbered M1, M2, ...):
+{notes_text}
+
+Write in {language}. Rules:
+- Use ONLY information from the notes. Do not invent numbers, moves, dates or quotes. If a note gives no stock move, do not make one up.
+- Merge notes about the same story. At most 6 highlights, the most market-moving first (a megacap or a sector-wide story beats a small company).
+- "read" is your interpretation for the sector or the index; write it as likely effects, not facts.
+- "sources" lists the note numbers (as numbers, without the M) a highlight is based on.
+
+Return ONLY valid JSON, no markdown:
+{{"highlights": [{{"headline": "<short, e.g. 'Broadcom beats, guides AI revenue higher'>", "company": "<name (TICKER) or sector>",
+  "what": "<1-2 sentences with numbers>", "move": "<stock move from the notes, or empty>",
+  "read": "<1 sentence: what it means for the sector / S&P 500>", "direction": "positive" or "negative" or "mixed", "sources": [1, 2]}}]}}"""

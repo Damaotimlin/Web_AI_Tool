@@ -140,10 +140,11 @@ What is in the mail:
 |------|--------|-----------------|
 | Today, latest results, next 14 days in detail, weeks 3-4 as a short "worth noting" list (nothing beyond 4 weeks) | `econ_calendar.py`: Fed, BEA, Treasury, Nasdaq and ForexFactory calendars, watchlist earnings dates, options expiry | no |
 | Market read, what to watch | the research pipeline on a topic built from that calendar and the themes in `daily_brief.toml`, summarized by the local model | yes |
+| Market movers | a second, deeper crawl (`[movers]` in `daily_brief.toml`, depth 2) for company and sector stories that are not on any calendar: earnings reactions, big single-stock moves, AI data-center news; merged into up to 6 highlights | yes |
 | Past 7 days | the regime call and stories of the previous briefs (`.daily_brief_history.json`), so one mail carries the week | no |
 | Run health | sites that blocked the crawl, sites and calendar sources that failed | no |
 
-- **Importance tiers** live in `RULES` in `econ_calendar.py`: T1 = FOMC, CPI, jobs report, PCE, GDP; T2 = PPI, retail sales, ISM, JOLTS, claims, FOMC minutes, the Fed Chair, long Treasury auctions, OPEC, watchlist earnings, holidays; T3 = minor (today only).
+- **Importance tiers** live in `RULES` in `econ_calendar.py`: T1 = FOMC, CPI, jobs report, PCE, GDP; T2 = PPI, retail sales, ISM, JOLTS, claims, FOMC minutes, the Fed Chair, long Treasury auctions, OPEC, watchlist earnings, holidays; T3 = minor: kept out of the Today table and listed compactly at the end of the mail (Fed speakers on one line, duplicates from different calendars merged).
 - **Blocked sites**: a scheduled run cannot solve a human check, so a site that refuses the crawler is listed in a banner at the top of the mail and counted in the subject (`[2 sites blocked] ...`).
 - **Missed days**: when no brief was written for a day or more (Mac off), the next run widens its crawl to the gap (up to a week) and says so in the mail.
 - **If the model or the crawl fails** the calendar is still sent, with the reason in the mail.

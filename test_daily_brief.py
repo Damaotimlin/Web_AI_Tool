@@ -220,5 +220,118 @@ class RollingWeek(unittest.TestCase):
         self.assertIn("No brief was written since Monday, Dec 07", doc)
 
 
+class Numbers(unittest.TestCase):
+    def test_parse_and_compare(self):
+        self.assertEqual(db.parse_num("1,697K"), 1697000)
+        self.assertEqual(db.parse_num("-105.00B"), -105e9)
+        self.assertEqual(db.parse_num("$3.45"), 3.45)
+        self.assertIsNone(db.parse_num(""))
+        self.assertEqual(db.versus("0.2%", "0.3%"), "below")
+        self.assertEqual(db.versus("64K", "50K"), "above")
+        self.assertEqual(db.versus("3.0%", "3.0%"), "in line")
+        self.assertEqual(db.versus("3.0%", ""), "")
+
+    def test_released_table_and_comment(self):
+        e = ec.Event(D(2026, 12, 4), "08:30", "Jobs report", 1, "jobs", details=[
+            {"name": "Nonfarm Payrolls", "actual": "64K", "forecast": "50K", "previous": "119K"},
+            {"name": "Unemployment Rate", "actual": "4.4%", "forecast": "4.4%", "previous": "4.4%"}])
+        cal = ec.Calendar(D(2026, 12, 7), [e], [], {}, [])
+        self.assertIn("Nonfarm Payrolls: actual 64K, forecast 50K, prior 119K -> above forecast by 14K", db.results_text([e]))
+        research = {"ran": True, "error": "", "digest": None, "articles": [], "failed": [], "blocked": [],
+                    "models": "m", "minutes": 1, "results_comment": {
+                        "releases": [{"release": "Jobs report", "comment": "Hiring beat."}], "overall": "Mild."}}
+        _, doc = db.render(cal, research, {}, dt.datetime(2026, 12, 7, 7, tzinfo=ec.ET_TZ))
+        self.assertIn("<th>Actual</th><th>Fcst</th><th>Prior</th>", doc)
+        self.assertIn('<b>64K</b> <span class="up">▲</span>', doc)
+        self.assertIn('<b>4.4%</b> <span class="eq">=</span>', doc)
+        self.assertIn('<div class="cmt">Hiring beat.</div></td></tr>', doc)    # after the numbers table
+        self.assertIn("Unemployment Rate: actual 4.4%, forecast 4.4%, prior 4.4% -> in line with forecast", db.results_text([e]))
+        self.assertIn("<b>What it means:</b> Mild.", doc)
+
+    def test_comments_given_per_indicator_are_joined_under_the_release(self):
+        jobs = ec.Event(D(2026, 12, 4), "08:30", "Jobs report (payrolls, unemployment)", 1, "jobs", details=[
+            {"name": "Nonfarm Payrolls", "actual": "-6K", "forecast": "92K", "previous": "144K"},
+            {"name": "Unemployment Rate", "actual": "4.0%", "forecast": "4.1%", "previous": "4.1%"}])
+        umich = ec.Event(D(2026, 12, 4), "10:00", "Michigan sentiment + inflation expectations", 2, "umich", details=[
+            {"name": "Michigan Consumer Sentiment", "actual": "55.7", "forecast": "53.4", "previous": "51.5"}])
+        got = db.comments_by_release([jobs, umich], [
+            {"release": "Nonfarm Payrolls", "comment": "Big miss."}, {"release": "Unemployment Rate", "comment": "Lower."},
+            {"release": "Michigan sentiment + inflation expectations:", "comment": "Better mood."},
+            {"release": "Something else", "comment": "dropped"}])
+        self.assertEqual(got, {"Jobs report (payrolls, unemployment)": "Big miss. Lower.",
+                               "Michigan sentiment + inflation expectations": "Better mood."})
+
+    def test_hourly_earnings_pair_is_labelled(self):
+        day = D(2026, 12, 4)
+        ev = ec.merge([row("nasdaq", day, "Average Hourly Earnings", previous="0.4%", actual="0.2%"),
+                       row("nasdaq", day, "Average Hourly Earnings", previous="3.1%", actual="3.0%")],
+                      today=D(2026, 12, 7))
+        self.assertEqual(sorted(d["name"] for d in ev[0].details),
+                         ["Average Hourly Earnings m/m", "Average Hourly Earnings y/y"])
+
+
+class MinorAndMovers(unittest.TestCase):
+    def test_minor_rows_go_to_the_end_merged(self):
+        today = D(2026, 12, 11)
+        ev = [ec.Event(today, "08:30", "Retail sales", 2, "retail_sales")] + [
+            ec.Event(today, "10:00", t, 3) for t in
+            ["FOMC Member Waller Speaks", "Fed Waller Speaks", "Speech - Governor Lisa D. Cook", "Fed Governor Cook Speaks",
+             "30-Year Bond Auction", "30-y Bond Auction", "U.S. Baker Hughes Oil Rig Count"]]
+        lines = db.minor_lines([e for e in ev if e.tier == 3])
+        self.assertEqual(len(lines), 3)                      # auction once, rig count, one speakers line
+        self.assertTrue(lines[-1].startswith("Fed speakers: Waller"))
+        self.assertIn("Cook", lines[-1])
+        _, doc = db.render(ec.Calendar(today, ev, ["fed"], {}, []), None, {}, dt.datetime(2026, 12, 11, 7, tzinfo=ec.ET_TZ))
+        self.assertLess(doc.index("Retail sales"), doc.index("Minor releases today (T3)"))
+        self.assertLess(doc.index("Minor releases today (T3)"), doc.index("Run health"))
+        self.assertNotIn('class="b3"', doc.split("Minor releases")[0])       # no T3 rows in the Today table
+
+    def test_movers_section_sources_and_history(self):
+        today = D(2026, 12, 11)
+        research = {"ran": True, "error": "", "digest": None, "articles": [], "blocked": [], "failed": [],
+                    "models": "m", "minutes": 1,
+                    "movers": {"error": "", "articles": [{"n": 1, "url": "https://x.example/avgo", "title": "Broadcom results", "site": "x.example"}],
+                               "highlights": [{"headline": "Broadcom beats, stock falls", "company": "Broadcom (AVGO)",
+                                               "what": "Revenue up 20%.", "move": "AVGO -4% after hours", "read": "Weighs on chips.",
+                                               "direction": "mixed", "sources": [1]}]}}
+        _, doc = db.render(ec.Calendar(today, [], ["fed"], {}, []), research, {}, dt.datetime(2026, 12, 11, 7, tzinfo=ec.ET_TZ))
+        self.assertIn("<h2>Market movers</h2>", doc)
+        self.assertIn('<a href="https://x.example/avgo">[M1]</a>', doc)
+        self.assertIn("[M1] <a href", doc)
+        self.assertIn("AVGO -4% after hours", doc)
+        e = db.history_entry(today, research)                # movers alone are worth keeping
+        self.assertEqual(e["highlights"][0], {"headline": "Broadcom beats, stock falls", "move": "AVGO -4% after hours",
+                                              "url": "https://x.example/avgo"})
+
+
+    def test_stale_urls_titles_and_trailing_json(self):
+        today = D(2026, 12, 12)
+        self.assertTrue(db.is_stale("https://www.cnbc.com/2026/11/06/stocks-making-the-biggest-moves.html", today, 4))
+        self.assertFalse(db.is_stale("https://www.cnbc.com/2026/12/11/broadcom-avgo-earnings.html", today, 4))
+        self.assertFalse(db.is_stale("https://apnews.com/article/stocks-markets-c7c4583ff", today, 4))
+        self.assertEqual(db.clean_title("3 days agoFed raises interest rates"), "Fed raises interest rates")
+        self.assertEqual(db._json_from('{"a": 1}\n\n{"b": 2}\nNote: extra'), {"a": 1})
+        self.assertEqual(db._json_from('Here: {"a": {"b": 2}} done'), {"a": {"b": 2}})
+
+
+    def test_in_line_release_is_marked_priced_in(self):
+        e = ec.Event(D(2026, 12, 11), "08:30", "CPI inflation", 1, "cpi", details=[
+            {"name": "Core CPI y/y", "actual": "2.9%", "forecast": "2.9%", "previous": "2.6%"},
+            {"name": "CPI m/m", "actual": "-0.1%", "forecast": "-0.1%", "previous": "0.4%"}])
+        self.assertIn("surprise: none", db.results_text([e]))
+        e.details[0]["actual"] = "3.0%"
+        self.assertIn("surprise: 1 figure(s) above forecast, 0 below, 1 in line", db.results_text([e]))
+        self.assertIn("rate read (fixed): more hawkish", db.results_text([e]))          # hotter core CPI
+
+    def test_rate_read_direction_and_size(self):
+        ev = lambda name, a, f: ec.Event(D(2026, 12, 11), "08:30", "x", 2, details=[{"name": name, "actual": a, "forecast": f}])
+        self.assertEqual(db.rate_read(ev("Initial Jobless Claims", "193K", "192K")), "unchanged")     # 1K is noise
+        self.assertEqual(db.rate_read(ev("Initial Jobless Claims", "230K", "205K")), "more dovish")   # weaker labour
+        self.assertEqual(db.rate_read(ev("Unemployment Rate", "4.0%", "4.1%")), "more hawkish")
+        self.assertEqual(db.rate_read(ev("Nonfarm Payrolls", "-6K", "92K")), "more dovish")
+        self.assertEqual(db.rate_read(ev("Core CPI m/m", "0.2%", "0.2%")), "unchanged")
+        self.assertEqual(db.rate_read(ev("Some new index", "5", "3")), "")                           # unknown: model decides
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,7 +37,7 @@ import time
 import tomllib
 import traceback
 from email.message import EmailMessage
-from email.utils import formatdate
+from email.utils import formatdate, make_msgid, parseaddr
 from pathlib import Path
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -90,16 +90,21 @@ def load_history() -> list[dict]:
 
 def history_entry(day: dt.date, research: dict) -> dict | None:
     dg = (research or {}).get("digest") or {}
-    if not dg.get("stories"):
+    mv = (research or {}).get("movers") or {}
+    marts = {a["n"]: a for a in mv.get("articles", [])}
+    highlights = [{"headline": str(h.get("headline", "")), "move": str(h.get("move", "")),
+                   "url": next((marts[n]["url"] for n in h.get("sources", []) if n in marts), "")}
+                  for h in mv.get("highlights", [])[:6] if h.get("headline")]
+    if not dg.get("stories") and not highlights:
         return None
     arts = {a["n"]: a for a in research.get("articles", [])}
     stories = []
-    for st in dg["stories"][:5]:
+    for st in dg.get("stories", [])[:5]:
         url = next((arts[n]["url"] for n in st.get("sources", []) if n in arts), "")
         stories.append({"headline": str(st.get("headline", "")), "what": str(st.get("what", "")),
                         "direction": str(st.get("direction", "neutral")).lower(), "url": url})
     return {"date": day.isoformat(), "regime": str(dg.get("regime", "mixed")).lower(),
-            "regime_reason": str(dg.get("regime_reason", "")), "stories": stories}
+            "regime_reason": str(dg.get("regime_reason", "")), "stories": stories, "highlights": highlights}
 
 
 def save_history(history: list[dict], entry: dict | None, today: dt.date) -> list[dict]:
@@ -222,10 +227,13 @@ def _json_from(raw: str):
     try:
         return json.loads(raw)
     except ValueError:
-        a, b = raw.find("{"), raw.rfind("}")
-        if a >= 0 and b > a:
-            return json.loads(raw[a:b + 1])
-        raise
+        a = raw.find("{")
+        if a < 0:
+            raise
+        try:
+            return json.JSONDecoder().raw_decode(raw[a:])[0]     # the first object; the model may add text after it
+        except ValueError:
+            return json.loads(raw[a:raw.rfind("}") + 1])
 
 
 def classify_issues(app, issues: list[str]) -> tuple[list[dict], list[dict]]:
@@ -239,11 +247,156 @@ def classify_issues(app, issues: list[str]) -> tuple[list[dict], list[dict]]:
     return blocked, failed
 
 
+_URL_DATE = re.compile(r"/(20\d\d)/(\d{1,2})/(\d{1,2})/")
+_AGO = re.compile(r"^\s*\d+\s*(?:min(?:ute)?s?|hours?|days?)\s+ago", re.I)
+
+
+def is_stale(url: str, today: dt.date, max_age_days: int) -> bool:
+    """True when the URL carries a date (/2026/11/06/) older than max_age_days. Undated URLs pass."""
+    m = _URL_DATE.search(url)
+    if not m:
+        return False
+    try:
+        return (today - dt.date(int(m[1]), int(m[2]), int(m[3]))).days > max_age_days
+    except ValueError:
+        return False
+
+
+def clean_title(t: str) -> str:
+    return _AGO.sub("", t or "").strip()
+
+
+def crawl_pass(app, topic: str, sites: list[str], n_read: int, n_keep: int, model: str, ext: str,
+               depth: int, minutes: float, chars: int, note_prompt, skip: set[str] = frozenset(),
+               prefix: str = "", today: dt.date | None = None, max_age_days: int = 4) -> dict:
+    """One crawl + one note per article. Returns {notes, blocked, failed, error, log_tail}."""
+    r = {"notes": [], "blocked": [], "failed": [], "error": "", "log_tail": ""}
+    if not sites:
+        r["error"] = "No sites configured."
+        return r
+    app._research_results = []
+    today = today or dt.date.today()
+    # Drop links whose URL dates them as old before the model picks its articles, so the picks are recent.
+    pick = app.ai_filter_titles
+    def fresh_only(titles, *a, **k):
+        keep = [t for t in titles if not is_stale(t.get("url", ""), today, max_age_days)]
+        if len(keep) < len(titles):
+            log(f"  {len(titles) - len(keep)} old links dropped before the model's pick")
+        return pick(keep, *a, **k)
+    app.ai_filter_titles = fresh_only
+    stop = app.StopFlag()
+    timer = threading.Timer(minutes * 60, stop.stop)
+    timer.daemon = True
+    timer.start()
+    last_log, shown = "", 0
+    try:
+        for step in app.run_research(topic, sites, n_read, model, "", crawl_depth=depth, stop_flag=stop):
+            last_log = step[0] or last_log
+            lines = last_log.split("\n")
+            for line in lines[shown:]:
+                log("  " + line)
+            shown = len(lines)
+    finally:
+        timer.cancel()
+        app.ai_filter_titles = pick
+    r["log_tail"] = "\n".join(last_log.split("\n")[-8:])
+    r["blocked"], r["failed"] = classify_issues(app, list(app._research_issues))
+    for site in re.findall(r"Found 0 (?:links|results) from (\S+)", last_log):
+        site = site.removeprefix("www.")
+        if not any(x["site"] == site for x in r["blocked"] + r["failed"]):
+            r["failed"].append({"site": site, "error": "returned nothing (no links / no search results)"})
+    results, titles = [], set()
+    for x in app._research_results:
+        key = re.sub(r"[^a-z0-9]", "", clean_title(x["title"]).lower())[:60]
+        if x["url"] in skip or key in titles:
+            continue
+        if is_stale(x["url"], today, max_age_days):
+            log(f"  skipped (old): {x['url']}")
+            continue
+        titles.add(key)
+        results.append(x)
+    if stop.stopped:
+        r["error"] = f"The crawl was stopped after {minutes:g} minutes."
+    if not results:
+        r["error"] = r["error"] or "The crawl found no relevant articles."
+        return r
+    fetch_fail = {}
+    for x in results[: n_keep * 2]:
+        if len(r["notes"]) >= n_keep:
+            break
+        url = x["url"]
+        dom = urlparse(url).netloc.removeprefix("www.")
+        try:
+            body = app.fetch_url(url, app.build_session_for_url(url, ""))[:chars]
+        except Exception as e:
+            fetch_fail[dom] = str(e)[:160]
+            continue
+        try:
+            note = _json_from(app.chat(note_prompt(topic, x["title"], body), ext))
+        except Exception as e:
+            log(f"  note failed for {url}: {e}")
+            continue
+        if not note.get("relevant", True) or not note.get("what"):
+            continue
+        n = len(r["notes"]) + 1
+        r["notes"].append({**{k: str(v) for k, v in note.items() if k != "relevant"},
+                           "n": n, "id": f"{prefix}{n}", "title": clean_title(x["title"])[:110],
+                           "url": app.resolve_google_news_url(url), "site": dom,
+                           "what": str(note.get("what", "")), "why": str(note.get("why", "")),
+                           "kind": str(note.get("kind", ""))})
+        log(f"  note {prefix}{n}: {clean_title(x['title'])[:70]}")
+    for dom, err in fetch_fail.items():
+        item = {"site": dom, "error": "article text could not be read: " + err}
+        (r["blocked"] if app._looks_like_block(err) else r["failed"]).append(item)
+    if not r["notes"] and not r["error"]:
+        r["error"] = "No article text could be read."
+    return r
+
+
+MOVERS_SITES = [
+    "https://www.cnbc.com/markets/",
+    "https://www.cnbc.com/technology/",
+    "https://finance.yahoo.com",
+    "https://www.marketwatch.com",
+    "https://www.reuters.com/markets/",
+    "https://www.reuters.com/technology/",
+    "https://apnews.com/business",
+]
+
+
+def run_movers(app, prompts, cfg: dict, cal: ec.Calendar, model: str, ext: str, ref: str,
+               since: dt.date | None, skip: set[str], chars: int) -> dict:
+    """Company and sector highlights of the day: {highlights, articles, error, blocked, failed}."""
+    mv, rc = cfg.get("movers", {}), cfg.get("research", {})
+    log("market movers pass")
+    topic = prompts.brief_movers_topic(cal.today.isoformat(), cal.today.strftime("%A"),
+                                       cfg.get("calendar", {}).get("watchlist", []),
+                                       since=since.strftime("%A %B %d") if since else "")
+    grow = 1.5 if since else 1.0
+    p = crawl_pass(app, topic, list(mv.get("sites", MOVERS_SITES)), int(int(mv.get("max_articles", 14)) * grow),
+                   int(int(mv.get("digest_articles", 8)) * grow), model, ext, int(mv.get("crawl_depth", 2)),
+                   float(mv.get("max_minutes", 25)), chars, prompts.brief_mover_note, skip=skip, prefix="M",
+                   today=cal.today, max_age_days=(cal.today - since).days + 1 if since else 4)
+    out = {"articles": p["notes"], "highlights": [], "error": p["error"],
+           "blocked": p["blocked"], "failed": p["failed"]}
+    if not p["notes"]:
+        return out
+    text = "\n".join(f"M{n['n']}. {n['title']} ({n['site']})\n   company: {n.get('company', '')}; stock move: "
+                     f"{n.get('move', '') or 'not given'}\n   {n['what']}\n   {n['why']}" for n in p["notes"])
+    raw = app.chat(prompts.brief_movers_synthesis(cal.today.isoformat(), text, rc.get("language", "English")), ref)
+    try:
+        out["highlights"] = list(_json_from(raw).get("highlights", []))
+        out["error"] = ""
+    except (ValueError, AttributeError):
+        out["error"] = "The model's highlights could not be read."
+    return out
+
+
 def run_research(cfg: dict, cal: ec.Calendar, since: dt.date | None = None) -> dict:
     """Crawl + score + summarize. Never raises: what went wrong is in the returned dict."""
     rc = cfg.get("research", {})
     out = {"ran": False, "error": "", "digest": None, "articles": [], "blocked": [], "failed": [],
-           "models": "", "minutes": 0.0, "log_tail": "", "since": since.isoformat() if since else ""}
+           "models": "", "minutes": 0.0, "log_tail": "", "results_comment": None, "movers": None, "since": since.isoformat() if since else ""}
     # Days were missed: read and keep half as many articles again, to cover the gap.
     focus = int(cfg.get("calendar", {}).get("horizon_days", 14))    # the news looks at these days' events
     grow = 1.5 if since else 1.0
@@ -274,69 +427,49 @@ def run_research(cfg: dict, cal: ec.Calendar, since: dt.date | None = None) -> d
         ref = app.pick_stage_model("refinement", models, model)
         out["models"] = ext if ext == ref else f"{ext} + {ref}"
 
+        res = cal.results()
+        if res and results_text(res):
+            try:
+                out["results_comment"] = _json_from(deterministic_chat(base, prompts.brief_results_comment(
+                    results_text(res), events_text(cal, 7), rc.get("language", "English")), ref))
+                log("results comment written")
+            except Exception as e:
+                log(f"results comment failed: {type(e).__name__}: {e}")
+
         topic = prompts.brief_topic(cal.today.isoformat(), cal.today.strftime("%A"),
                                     events_text(cal, focus), rc.get("themes", []),
                                     since=since.strftime("%A %B %d") if since else "")
-        stop = app.StopFlag()
-        limit = float(rc.get("max_minutes", 45)) * 60
-        timer = threading.Timer(limit, stop.stop)
-        timer.daemon = True
-        timer.start()
-        last_log, shown = "", 0
-        try:
-            for step in app.run_research(topic, list(rc.get("sites", [])), n_read,
-                                         model, "", crawl_depth=int(rc.get("crawl_depth", 1)), stop_flag=stop):
-                last_log = step[0] or last_log
-                lines = last_log.split("\n")
-                for line in lines[shown:]:
-                    log("  " + line)
-                shown = len(lines)
-        finally:
-            timer.cancel()
+        chars = int(rc.get("article_chars", 6000))
+        p1 = crawl_pass(app, topic, list(rc.get("sites", [])), n_read, n_digest, model, ext,
+                        int(rc.get("crawl_depth", 1)), float(rc.get("max_minutes", 45)), chars,
+                        prompts.brief_article_note, today=cal.today,
+                        max_age_days=(cal.today - since).days + 1 if since else 4)
         out["ran"] = True
-        out["log_tail"] = "\n".join(last_log.split("\n")[-8:])
-        out["blocked"], out["failed"] = classify_issues(app, list(app._research_issues))
-        for site in re.findall(r"Found 0 (?:links|results) from (\S+)", last_log):
-            site = site.removeprefix("www.")
-            if not any(x["site"] == site for x in out["blocked"] + out["failed"]):
-                out["failed"].append({"site": site, "error": "returned nothing (no links / no search results)"})
-        results = list(app._research_results)
-        if stop.stopped:
-            out["error"] = f"The crawl was stopped after {rc.get('max_minutes', 45)} minutes."
-        if not results:
-            out["error"] = out["error"] or "The crawl found no relevant articles."
-            return out
-
-        # Notes per article, then one synthesis.
-        notes, fetch_fail = [], {}
-        for r in results[: n_digest * 2]:
-            if len(notes) >= n_digest:
-                break
-            url = r["url"]
-            dom = urlparse(url).netloc.removeprefix("www.")
-            try:
-                body = app.fetch_url(url, app.build_session_for_url(url, ""))[:3500]
-            except Exception as e:
-                fetch_fail[dom] = str(e)[:160]
-                continue
-            try:
-                note = _json_from(app.chat(prompts.brief_article_note(topic, r["title"], body), ext))
-            except Exception as e:
-                log(f"  note failed for {url}: {e}")
-                continue
-            if not note.get("relevant", True) or not note.get("what"):
-                continue
-            notes.append({"n": len(notes) + 1, "title": r["title"][:110], "url": app.resolve_google_news_url(url),
-                          "site": dom, "what": str(note.get("what", "")), "why": str(note.get("why", "")),
-                          "kind": str(note.get("kind", ""))})
-            log(f"  note {len(notes)}: {r['title'][:70]}")
-        for dom, err in fetch_fail.items():
-            item = {"site": dom, "error": "article text could not be read: " + err}
-            (out["blocked"] if app._looks_like_block(err) else out["failed"]).append(item)
+        out["log_tail"] = p1["log_tail"]
+        out["blocked"], out["failed"] = p1["blocked"], p1["failed"]
+        notes = p1["notes"]
         out["articles"] = notes
+
+        # Second pass: company and sector stories that are not on any calendar (earnings reactions,
+        # big single-stock moves, AI data-center news). Its failure never stops the macro digest.
+        mv = cfg.get("movers", {})
+        if mv.get("enabled", True):
+            try:
+                out["movers"] = run_movers(app, prompts, cfg, cal, model, ext, ref, since,
+                                           skip={n["url"] for n in notes}, chars=chars)
+                for k in ("blocked", "failed"):
+                    for item in out["movers"].pop(k, []):
+                        if not any(x["site"] == item["site"] for x in out[k]):
+                            out[k].append(item)
+            except Exception as e:
+                out["movers"] = {"error": f"{type(e).__name__}: {e}", "articles": [], "highlights": []}
+                log(traceback.format_exc())
+
         if not notes:
-            out["error"] = "No article text could be read for the digest."
+            out["error"] = p1["error"] or "No article text could be read for the digest."
             return out
+        if p1["error"]:
+            out["error"] = p1["error"]
         notes_text = "\n".join(f"{n['n']}. [{n['kind'] or 'note'}] {n['title']} ({n['site']})\n   {n['what']}\n   {n['why']}"
                                for n in notes)
         raw = app.chat(prompts.brief_synthesis(cal.today.isoformat(), events_text(cal, focus), notes_text,
@@ -366,7 +499,13 @@ td:first-child,th:first-child{width:96px}td:nth-child(2),th:nth-child(2){width:3
 .t1{font-weight:700}.b1,.b2,.b3,.on,.off,.mix{display:inline-block;border-radius:4px;padding:0 6px;font-size:11px;font-weight:700;line-height:18px}
 .b1{background:#fde2e1;color:#b42318}.b2{background:#fdf0d5;color:#93580a}.b3{background:#e7e9ee;color:#555e6c}
 .on{background:#d9f2e1;color:#11633a}.off{background:#fde2e1;color:#b42318}.mix{background:#e7e9ee;color:#555e6c}
-.num{color:#475467;font-size:13px}.why{color:#667085;font-size:13px}
+.num{color:#475467;font-size:13px}
+table.nums{width:auto;margin:5px 0 2px}table.nums td,table.nums th{width:auto!important}
+table.nums td.ind{min-width:150px;max-width:260px}
+@media (max-width:520px){table.nums td.ind{min-width:0;max-width:140px}table.nums td,table.nums th{padding-right:8px}}.cmt{font-size:13px;color:#344054;margin-top:6px;line-height:1.45}table.nums td,table.nums th{padding:2px 12px 2px 0;border:0;font-size:13px}
+table.nums th{font-size:11px;text-transform:none;letter-spacing:0}table.nums td.ind{color:#475467;padding-right:16px}
+td.v{white-space:nowrap;font-variant-numeric:tabular-nums}.up,.dn{color:#1a5fb4}.eq{color:#667085}
+.note{background:#f0f4fa;border-left:3px solid #1a5fb4;border-radius:6px;padding:8px 12px;margin:8px 0;font-size:14px}.why{color:#667085;font-size:13px}
 .warn{background:#fff4e0;border:1px solid #f0c36d;color:#6b4500;border-radius:10px;padding:12px 14px;margin:12px 0}
 .err{background:#fde9e7;border:1px solid #f0a59f;color:#7a1c14;border-radius:10px;padding:12px 14px;margin:12px 0}
 .day{font-weight:700;background:#eef0f4}a{color:#1a5fb4}.foot{color:#667085;font-size:12px;margin-top:26px}
@@ -375,7 +514,8 @@ ul{margin:6px 0;padding-left:20px}li{margin:3px 0}
 body{background:#15171a;color:#e6e8eb}.card{background:#1e2126;border-color:#32363d}h2{border-color:#32363d}
 td,th{border-color:#2c3036}.sub,.why,th,.foot{color:#9aa3af}.t,.num{color:#b6bdc8}.loc{color:#7d8591}
 .b1,.off{background:#5a1f1b;color:#ffb4ab}.b2{background:#55400f;color:#ffd58a}.b3,.mix{background:#343941;color:#c3c9d2}
-.on{background:#174a2c;color:#9be3b5}.warn{background:#3d2f10;border-color:#7a5c17;color:#ffdf9e}
+.on{background:#174a2c;color:#9be3b5}table.nums td.ind{color:#b6bdc8}.up,.dn{color:#7db4ff}
+.note{background:#1c2633;border-left-color:#7db4ff}.cmt{color:#c9d0da}.warn{background:#3d2f10;border-color:#7a5c17;color:#ffdf9e}
 .err{background:#4a1c18;border-color:#8a3a33;color:#ffc9c2}.day{background:#262a30}a{color:#7db4ff}}
 """
 
@@ -394,27 +534,172 @@ def when_cell(e: ec.Event, local_tz) -> str:
     return f'<span class="t">{e.time} ET</span><br><span class="loc">{loc:%H:%M}{plus} local</span>'
 
 
+_UNITS = {"K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}
+
+
+def parse_num(s: str) -> float | None:
+    """'0.3%' -> 0.3, '-105.00B' -> -1.05e11, '$3.45' -> 3.45, '1,697K' -> 1.697e6; None if not a number."""
+    m = re.fullmatch(r"\s*\$?\s*([-+]?[\d,]*\.?\d+)\s*([KMBT%]?)\s*", str(s or ""), re.I)
+    if not m:
+        return None
+    v = float(m.group(1).replace(",", ""))
+    return v * _UNITS.get(m.group(2).upper(), 1)
+
+
+def versus(actual: str, forecast: str) -> str:
+    """'above' / 'below' / 'in line' / '' (no forecast or not comparable)."""
+    a, f = parse_num(actual), parse_num(forecast)
+    if a is None or f is None:
+        return ""
+    if abs(a - f) <= 1e-9 * max(1.0, abs(f)):
+        return "in line"
+    return "above" if a > f else "below"
+
+
 def numbers_html(e: ec.Event, with_actual: bool) -> str:
-    rows = []
-    for d in e.details:
-        bits = []
-        if with_actual and d.get("actual"):
-            bits.append(f"<b>{esc(d['actual'])}</b>")
-        if d.get("forecast"):
-            bits.append(f"fcst {esc(d['forecast'])}")
-        if d.get("previous"):
-            bits.append(f"prev {esc(d['previous'])}")
-        if bits:
-            rows.append(f"{esc(d['name'])}: {' · '.join(bits)}")
-    return "<br>".join(rows)
+    """The numbers as a small table: Actual (released only), Forecast, Prior."""
+    rows = [d for d in e.details if (with_actual and d.get("actual")) or d.get("forecast") or d.get("previous")]
+    if not rows:
+        return ""
+    head = ("<th>Actual</th>" if with_actual else "") + "<th>Fcst</th><th>Prior</th>"
+    body = []
+    for d in rows:
+        cells = ""
+        if with_actual:
+            v = versus(d.get("actual", ""), d.get("forecast", ""))
+            mark = {"above": '<span class="up">▲</span>', "below": '<span class="dn">▼</span>',
+                    "in line": '<span class="eq">=</span>'}.get(v, "")
+            cells += f'<td class="v"><b>{esc(d.get("actual") or "–")}</b> {mark}</td>'
+        cells += f'<td class="v">{esc(d.get("forecast") or "–")}</td><td class="v">{esc(d.get("previous") or "–")}</td>'
+        body.append(f'<tr><td class="ind">{esc(d["name"])}</td>{cells}</tr>')
+    return f'<table class="nums"><tr><th></th>{head}</tr>{"".join(body)}</table>'
 
 
-def event_row(e: ec.Event, local_tz, with_actual=False, show_why=True) -> str:
+def comments_by_release(res: list[ec.Event], answers: list[dict]) -> dict[str, str]:
+    """The model's comments keyed by release title. It is asked for one per release, but a small model
+    sometimes answers per indicator: those are joined under the release the indicator belongs to."""
+    norm = lambda x: re.sub(r"[^a-z0-9]+", " ", str(x).lower()).strip()
+    owner = {}
+    for e in res:
+        owner[norm(e.title)] = e.title
+        for d in e.details:
+            owner.setdefault(norm(d["name"]), e.title)
+    out: dict[str, list[str]] = {}
+    for a in answers or []:
+        title = owner.get(norm(a.get("release", "")))
+        if title and a.get("comment"):
+            out.setdefault(title, []).append(str(a["comment"]).strip())
+    return {t: " ".join(c) for t, c in out.items()}
+
+
+def deterministic_chat(base: str, prompt: str, model: str) -> str:
+    """One answer per input: temperature 0 and a fixed seed, so a re-run on the same numbers says the same thing."""
+    import requests
+    r = requests.post(f"{base}/v1/chat/completions", timeout=300,
+                      json={"model": model, "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0, "seed": 7})
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"]
+
+
+# Which way a surprise pushes rate expectations: +1 a higher number is hawkish, -1 a higher number is dovish.
+_HAWKISH_WHEN_HIGHER = [
+    (-1, r"unemployment rate|jobless claims|unemployment claims|continuing claims"),
+    (+1, r"cpi|pce|ppi|price|inflation|hourly earnings|wage|payroll|employment change|nonfarm|jobs|retail sales|gdp"
+         r"|pmi|ism|jolts|job openings|sentiment|consumer confidence|durable|industrial production|housing starts"),
+]
+
+
+def surprise_sign(name: str, actual: str, forecast: str) -> int | None:
+    """+1 hawkish, -1 dovish, 0 in line or too small to matter, None when the direction is not known."""
+    a, f = parse_num(actual), parse_num(forecast)
+    if a is None or f is None:
+        return None
+    pct = actual.strip().endswith("%")
+    gap = a - f
+    if (abs(gap) < 0.05) if pct else (abs(gap) < 0.03 * max(abs(f), 1e-9)):
+        return 0
+    for sign, pat in _HAWKISH_WHEN_HIGHER:
+        if re.search(pat, name, re.I):
+            return sign * (1 if gap > 0 else -1)
+    return None
+
+
+def rate_read(e: ec.Event) -> str:
+    """The release's push on rate expectations, decided in code so re-runs agree: '' when unknown."""
+    signs = [surprise_sign(d["name"], d["actual"], d.get("forecast", "")) for d in e.details if d.get("actual")]
+    if not signs or None in signs:
+        return ""
+    up, down = signs.count(1), signs.count(-1)
+    return "mixed" if up and down else "more hawkish" if up else "more dovish" if down else "unchanged"
+
+
+def results_text(res: list[ec.Event]) -> str:
+    """Released numbers for the model, with the comparison already worked out."""
+    lines = []
+    for e in res:
+        lines.append(f"{e.title}:")
+        votes = [versus(d["actual"], d.get("forecast", "")) for d in e.details if d.get("actual")]
+        if votes and all(v == "in line" for v in votes):
+            lines.append("  surprise: none - every figure matched its forecast, so the result was already priced in")
+        elif any(v in ("above", "below") for v in votes):
+            lines.append(f"  surprise: {votes.count('above')} figure(s) above forecast, {votes.count('below')} below, "
+                         f"{votes.count('in line')} in line")
+        rr = rate_read(e)
+        if rr:
+            lines.append(f"  rate read (fixed): {rr}" + (" - the misses are too small to matter" if rr == "unchanged" and
+                                                          any(v in ("above", "below") for v in votes) else ""))
+        for d in e.details:
+            if not d.get("actual"):
+                continue
+            v = versus(d["actual"], d.get("forecast", ""))
+            gap = ""
+            a, f = parse_num(d["actual"]), parse_num(d.get("forecast", ""))
+            if v in ("above", "below") and a is not None and f is not None:
+                unit = re.search(r"([KMBT%])\s*$", d["actual"].strip(), re.I)
+                u = unit.group(1).upper() if unit else ""
+                diff = (a - f) / _UNITS.get(u, 1)
+                gap = f" by {abs(diff):.3g}{' pt' if u == '%' else u}"
+                if f and u != "%" and (a < 0) != (f < 0):
+                    gap += " (sign flipped)"
+            verdict = {"above": f"above forecast{gap}", "below": f"below forecast{gap}",
+                       "in line": "in line with forecast"}.get(v, "")
+            lines.append(f"  - {d['name']}: actual {d['actual']}, forecast {d.get('forecast') or 'n/a'}, "
+                         f"prior {d.get('previous') or 'n/a'}" + (f" -> {verdict}" if verdict else ""))
+    return "\n".join(lines)
+
+
+_SPEAKER = re.compile(r"(?:FOMC Member|Fed(?:eral Reserve)?(?: Governor| Vice Chair)?|Governor)\s+(?:[A-Z][\w.]*\s+)*?([A-Z][a-z]+)\s+Speaks"
+                      r"|^(?:Speech|Discussion|Testimony|Remarks)\s*-\s*(?:Vice Chair(?: for Supervision)?|Governor|President)\s+.*?([A-Z][a-z]+)$")
+
+
+def minor_lines(events: list[ec.Event]) -> list[str]:
+    """Tier 3 rows as short HTML lines: duplicates from different calendars merged, Fed speakers on one line."""
+    speakers, lines, seen = {}, [], set()
+    for e in events:
+        m = _SPEAKER.search(e.title)
+        if m:
+            name = m.group(1) or m.group(2)
+            speakers.setdefault(name, e.time)
+            continue
+        norm = re.sub(r"[^a-z0-9]", "", e.title.lower().replace("-year", "-y").replace("year", "y"))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        num = fmt_details(e, with_actual=True)
+        lines.append(f'<span class="t">{esc(e.time or "")}</span> {esc(e.title)}' + (f' <span class="num">· {esc(num)}</span>' if num else ""))
+    if speakers:
+        lines.append("Fed speakers: " + ", ".join(f"{esc(n)}" + (f' <span class="t">{esc(t)}</span>' if t else "")
+                                                   for n, t in speakers.items()))
+    return lines
+
+
+def event_row(e: ec.Event, local_tz, with_actual=False, show_why=True, comment: str = "") -> str:
     nums = numbers_html(e, with_actual)
     why = f'<div class="why">{esc(e.why)}</div>' if show_why and e.why and e.tier == 1 else ""
     return (f'<tr><td>{when_cell(e, local_tz)}</td><td><span class="b{e.tier}">T{e.tier}</span></td>'
             f'<td><span class="{"t1" if e.tier == 1 else ""}">{esc(e.title)}</span>{why}'
-            + (f'<div class="num">{nums}</div>' if nums else "") + "</td></tr>")
+            + nums + (f'<div class="cmt">{esc(comment)}</div>' if comment else "") + "</td></tr>")
 
 
 def render(cal: ec.Calendar, research: dict | None, cfg: dict, now_et: dt.datetime,
@@ -447,18 +732,32 @@ def render(cal: ec.Calendar, research: dict | None, cfg: dict, now_et: dt.dateti
         p.append(f'<div class="card"><span class="sub">Next top-tier events</span><br>{chips}</div>')
 
     p.append("<h2>Today</h2>")
-    todays = cal.on(today, 3)
+    todays = cal.on(today, 2)
+    minor = [e for e in cal.on(today, 3) if e.tier == 3]
     if todays:
         p.append('<table><tr><th>Time</th><th></th><th>Event</th></tr>'
                  + "".join(event_row(e, local_tz) for e in todays) + "</table>")
     else:
-        p.append('<div class="sub">No scheduled US releases today.</div>')
+        p.append('<div class="sub">No major US releases today.</div>')
+    if minor:
+        p.append(f'<div class="sub">+ {len(minor_lines(minor))} minor item(s), listed at the end.</div>')
 
     res = cal.results()
     if res:
-        p.append(f"<h2>Latest results ({res[0].date:%a %b %d})</h2>")
-        p.append('<table><tr><th>Time</th><th></th><th>Release</th></tr>'
-                 + "".join(event_row(e, local_tz, with_actual=True, show_why=False) for e in res) + "</table>")
+        ago = (today - res[0].date).days
+        p.append(f"<h2>Already released: {res[0].date:%a %b %d} "
+                 f"({'yesterday' if ago == 1 else f'{ago} days ago'})</h2>")
+        comments = comments_by_release(res, ((research or {}).get("results_comment") or {}).get("releases", []))
+        rows = []
+        for e in res:
+            rows.append(event_row(e, local_tz, with_actual=True, show_why=False, comment=comments.get(e.title, "")))
+        p.append('<table><tr><th>Time</th><th></th><th>Release</th></tr>' + "".join(rows) + "</table>")
+        overall = ((research or {}).get("results_comment") or {}).get("overall", "")
+        if overall:
+            p.append(f'<div class="note"><b>What it means:</b> {esc(overall)} '
+                     '<span class="sub">(model reading of the numbers above)</span></div>')
+        p.append('<div class="sub">▲ above forecast · ▼ below · = in line. Above is not always good for stocks: '
+                 "a hot inflation print is bad news, a strong payrolls number can be either.</div>")
 
     p.append(f"<h2>Next {horizon} days</h2>")
     ahead = cal.between(today + dt.timedelta(days=1), today + dt.timedelta(days=horizon), 2)
@@ -519,10 +818,27 @@ def render(cal: ec.Calendar, research: dict | None, cfg: dict, now_et: dt.dateti
                              f'<div class="why"><b>If it surprises:</b> {esc(w.get("if_surprise", ""))}</div></div>')
         if research.get("error"):
             p.append(f'<div class="err"><b>News digest incomplete.</b> {esc(research["error"])}</div>')
-        if research.get("articles"):
+        mv = research.get("movers")
+        if mv is not None:
+            p.append("<h2>Market movers</h2>")
+            marts = {a["n"]: a for a in mv.get("articles", [])}
+            for h in mv.get("highlights", [])[:6]:
+                d = str(h.get("direction", "mixed")).lower()
+                cls = {"positive": "on", "negative": "off"}.get(d, "mix")
+                src = " ".join(f'<a href="{esc(marts[n]["url"])}">[M{n}]</a>' for n in h.get("sources", []) if n in marts)
+                move = f'<div class="why"><b>Move:</b> {esc(h["move"])}</div>' if h.get("move") else ""
+                p.append(f'<div class="card"><b>{esc(h.get("headline", ""))}</b> <span class="{cls}">{esc(d)}</span>'
+                         + (f' <span class="sub">{esc(h["company"])}</span>' if h.get("company") else "")
+                         + f'<div>{esc(h.get("what", ""))}</div>{move}'
+                         f'<div class="why"><b>Read:</b> {esc(h.get("read", ""))} {src}</div></div>')
+            if mv.get("error"):
+                p.append(f'<div class="err"><b>Market movers incomplete.</b> {esc(mv["error"])}</div>')
+        srcs = [(str(a["n"]), a) for a in research.get("articles", [])] + \
+               [(f'M{a["n"]}', a) for a in (mv or {}).get("articles", [])]
+        if srcs:
             p.append("<h2>Sources</h2><ul>" + "".join(
-                f'<li>[{a["n"]}] <a href="{esc(a["url"])}">{esc(a["title"])}</a> <span class="sub">{esc(a["site"])}</span></li>'
-                for a in research["articles"]) + "</ul>")
+                f'<li>[{n}] <a href="{esc(a["url"])}">{esc(a["title"])}</a> <span class="sub">{esc(a["site"])}</span></li>'
+                for n, a in srcs) + "</ul>")
             p.append('<div class="sub">The written part is produced by a local language model from the articles above; '
                      "check a number against its source before acting on it. Calendar dates come from the published calendars.</div>")
 
@@ -538,6 +854,11 @@ def render(cal: ec.Calendar, research: dict | None, cfg: dict, now_et: dt.dateti
             items = "".join(
                 "<li>" + (f'<a href="{esc(st["url"])}">{esc(st["headline"])}</a>' if st.get("url") else f'<b>{esc(st["headline"])}</b>')
                 + f' <span class="why">{esc(st.get("what", ""))}</span></li>' for st in h.get("stories", []))
+            if h.get("highlights"):
+                items += "".join(
+                    "<li>" + (f'<a href="{esc(st["url"])}">{esc(st["headline"])}</a>' if st.get("url") else f'<b>{esc(st["headline"])}</b>')
+                    + (f' <span class="why">{esc(st["move"])}</span>' if st.get("move") else "") + "</li>"
+                    for st in h["highlights"])
             p.append(f'<div class="card"><b>{dt.date.fromisoformat(h["date"]):%A, %b %d}</b> <span class="{cls}">{esc(h["regime"])}</span> '
                      f'<span class="why">{esc(h.get("regime_reason", ""))}</span><ul>{items}</ul></div>')
         have = {h["date"] for h in week}
@@ -545,6 +866,10 @@ def render(cal: ec.Calendar, research: dict | None, cfg: dict, now_et: dt.dateti
                    and d.isoformat() > min(h["date"] for h in history)]      # not the days before the first brief
         if missing:
             p.append('<div class="sub">No digest on ' + ", ".join(f"{d:%a %b %d}" for d in sorted(missing)) + ".</div>")
+
+    if minor:
+        p.append(f"<h2>Minor releases today (T3)</h2>")
+        p.append('<div class="sub">' + "<br>".join(minor_lines(minor)) + "</div>")
 
     # Run health.
     health = []
@@ -593,6 +918,7 @@ def build_message(cfg: dict, subject: str, doc: str) -> EmailMessage:
     msg["From"] = em.get("from", "Market Brief <brief@localhost>")
     msg["To"] = ", ".join(em.get("to", []))
     msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid("brief", domain=parseaddr(msg["From"])[1].rpartition("@")[2] or "localhost")
     msg["Auto-Submitted"] = "auto-generated"
     msg["X-ML-Kind"] = "brief"
     msg.set_content(html_to_text(doc))
@@ -698,6 +1024,7 @@ def run(args) -> int:
     if cfg.get("research", {}).get("enabled", True) and not args.no_research:
         research = run_research(cfg, cal, gap_since(history, now_et.date()))
         log(f"research: ran={research['ran']} articles={len(research['articles'])} "
+            f"movers={len((research.get('movers') or {}).get('highlights', []))} "
             f"blocked={[b['site'] for b in research['blocked']]} error={research['error']!r}")
 
     subject, doc = render(cal, research, cfg, dt.datetime.now(ET), history)
