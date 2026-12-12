@@ -383,12 +383,14 @@ def run_movers(app, prompts, cfg: dict, cal: ec.Calendar, model: str, ext: str, 
         return out
     text = "\n".join(f"M{n['n']}. {n['title']} ({n['site']})\n   company: {n.get('company', '')}; stock move: "
                      f"{n.get('move', '') or 'not given'}\n   {n['what']}\n   {n['why']}" for n in p["notes"])
-    raw = app.chat(prompts.brief_movers_synthesis(cal.today.isoformat(), text, rc.get("language", "English")), ref)
+    base, writers, used = ref
     try:
-        out["highlights"] = list(_json_from(raw).get("highlights", []))
+        out["highlights"] = list(write_json(base, prompts.brief_movers_synthesis(cal.today.isoformat(), text,
+                                            rc.get("language", "English")), writers,
+                                            lambda j: bool(j.get("highlights")), used=used)["highlights"])
         out["error"] = ""
-    except (ValueError, AttributeError):
-        out["error"] = "The model's highlights could not be read."
+    except Exception as e:
+        out["error"] = f"The highlights could not be written: {e}"
     return out
 
 
@@ -425,13 +427,22 @@ def run_research(cfg: dict, cal: ec.Calendar, since: dt.date | None = None) -> d
         model = rc.get("model", "auto")
         ext = app.pick_stage_model("extraction", models, model)
         ref = app.pick_stage_model("refinement", models, model)
+        # The parts the reader sees can be written by a stronger model; the crawl model is the fallback.
+        writer = rc.get("writer_model", "")
+        if writer and writer not in models:
+            log(f"writer model {writer} is not in LM Studio's list; using {ref}")
+            writer = ""
+        writers, used = [writer or ref, ref], []
         out["models"] = ext if ext == ref else f"{ext} + {ref}"
+        if writer:
+            out["models"] += f", written by {writer}"
 
         res = cal.results()
         if res and results_text(res):
             try:
-                out["results_comment"] = _json_from(deterministic_chat(base, prompts.brief_results_comment(
-                    results_text(res), events_text(cal, 7), rc.get("language", "English")), ref))
+                out["results_comment"] = write_json(base, prompts.brief_results_comment(
+                    results_text(res), events_text(cal, 7), rc.get("language", "English")), writers,
+                    lambda j: bool(j.get("releases")), temperature=0, used=used)
                 log("results comment written")
             except Exception as e:
                 log(f"results comment failed: {type(e).__name__}: {e}")
@@ -455,7 +466,7 @@ def run_research(cfg: dict, cal: ec.Calendar, since: dt.date | None = None) -> d
         mv = cfg.get("movers", {})
         if mv.get("enabled", True):
             try:
-                out["movers"] = run_movers(app, prompts, cfg, cal, model, ext, ref, since,
+                out["movers"] = run_movers(app, prompts, cfg, cal, model, ext, (base, writers, used), since,
                                            skip={n["url"] for n in notes}, chars=chars)
                 for k in ("blocked", "failed"):
                     for item in out["movers"].pop(k, []):
@@ -472,17 +483,20 @@ def run_research(cfg: dict, cal: ec.Calendar, since: dt.date | None = None) -> d
             out["error"] = p1["error"]
         notes_text = "\n".join(f"{n['n']}. [{n['kind'] or 'note'}] {n['title']} ({n['site']})\n   {n['what']}\n   {n['why']}"
                                for n in notes)
-        raw = app.chat(prompts.brief_synthesis(cal.today.isoformat(), events_text(cal, focus), notes_text,
-                                               rc.get("language", "English")), ref)
         try:
-            out["digest"] = _json_from(raw)
-        except ValueError:
-            out["digest"] = {"text": raw.strip()}
+            out["digest"] = write_json(base, prompts.brief_synthesis(cal.today.isoformat(), events_text(cal, focus),
+                                       notes_text, rc.get("language", "English")), writers,
+                                       lambda j: bool(j.get("stories") or j.get("regime")), used=used)
+        except Exception as e:
+            out["error"] = out["error"] or f"The market read could not be written: {e}"
     except Exception as e:
         out["error"] = out["error"] or f"{type(e).__name__}: {e}"
         log(traceback.format_exc())
     finally:
         out["minutes"] = round((time.time() - t0) / 60, 1)
+        fell_back = [m for m in locals().get("used", []) if m != locals().get("writers", [""])[0]]
+        if fell_back:
+            out["models"] += f" (fallback to {fell_back[0]} for {len(fell_back)} part(s))"
     return out
 
 
@@ -592,14 +606,34 @@ def comments_by_release(res: list[ec.Event], answers: list[dict]) -> dict[str, s
     return {t: " ".join(c) for t, c in out.items()}
 
 
-def deterministic_chat(base: str, prompt: str, model: str) -> str:
-    """One answer per input: temperature 0 and a fixed seed, so a re-run on the same numbers says the same thing."""
+def deterministic_chat(base: str, prompt: str, model: str, temperature: float = 0) -> str:
+    """At temperature 0 with a fixed seed a re-run on the same numbers says the same thing."""
     import requests
-    r = requests.post(f"{base}/v1/chat/completions", timeout=300,
+    r = requests.post(f"{base}/v1/chat/completions", timeout=900,
                       json={"model": model, "messages": [{"role": "user", "content": prompt}],
-                            "temperature": 0, "seed": 7})
+                            "temperature": temperature, "seed": 7})
     r.raise_for_status()
     return r.json()["choices"][0]["message"]["content"]
+
+
+def write_json(base: str, prompt: str, writers: list[str], ok, temperature: float = 0,
+               used: list | None = None) -> dict:
+    """The written parts (digest, movers, release comments): the writer model gets two tries, then the
+    next model in the list one. ok(obj) says whether the answer is usable. Raises when nobody managed."""
+    last = None
+    for i, model in enumerate(dict.fromkeys(m for m in writers if m)):
+        for attempt in range(2 if i == 0 else 1):
+            try:
+                obj = _json_from(deterministic_chat(base, prompt, model, temperature))
+                if isinstance(obj, dict) and ok(obj):
+                    if used is not None:
+                        used.append(model)
+                    return obj
+                last = ValueError("answer without the expected fields")
+            except Exception as e:
+                last = e
+            log(f"  {model} gave no usable answer (try {attempt + 1}): {last}")
+    raise last or ValueError("no writer model")
 
 
 # Which way a surprise pushes rate expectations: +1 a higher number is hawkish, -1 a higher number is dovish.

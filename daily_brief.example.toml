@@ -27,6 +27,8 @@ watchlist = ["NVDA", "TSM", "GOOG", "GOOGL", "META", "AMZN", "MSFT", "AAPL", "TS
 enabled = true           # false = calendar only, no crawl and no language model
 provider_url = "http://localhost:1234"   # LM Studio
 model = "auto"           # auto = the tool's usual extraction / refinement routing
+# writer_model = "thinkingmachines/inkling-2-mini"   # optional: a stronger model for the written parts; the model above
+#                                                    # reads the articles and takes over if this one fails twice
 language = "English"     # language of the written part
 crawl_depth = 1          # 1 standard, 2 deep, 3 very deep (much slower)
 max_articles = 12        # articles the model reads and scores

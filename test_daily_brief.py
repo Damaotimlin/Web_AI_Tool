@@ -333,5 +333,21 @@ class MinorAndMovers(unittest.TestCase):
         self.assertEqual(db.rate_read(ev("Some new index", "5", "3")), "")                           # unknown: model decides
 
 
+class Writer(unittest.TestCase):
+    def test_writer_retries_then_falls_back(self):
+        calls = []
+        replies = {"good": ['{"stories": [1]}'], "bad": ["not json", '{"other": 1}']}
+        orig = db.deterministic_chat
+        db.deterministic_chat = lambda base, prompt, model, temperature=0: (calls.append(model), replies[model].pop(0))[1]
+        try:
+            used = []
+            obj = db.write_json("x", "p", ["bad", "good"], lambda j: bool(j.get("stories")), used=used)
+        finally:
+            db.deterministic_chat = orig
+        self.assertEqual(obj, {"stories": [1]})
+        self.assertEqual(calls, ["bad", "bad", "good"])              # two tries for the writer, one for the fallback
+        self.assertEqual(used, ["good"])
+
+
 if __name__ == "__main__":
     unittest.main()
