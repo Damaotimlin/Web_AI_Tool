@@ -349,5 +349,11 @@ class Writer(unittest.TestCase):
         self.assertEqual(used, ["good"])
 
 
+    def test_deadline_gives_up_on_a_stuck_call(self):
+        import time
+        self.assertEqual(db.with_deadline(lambda: 5, 0.01), (5, False))
+        self.assertEqual(db.with_deadline(lambda: time.sleep(5), 0.002), (None, True))
+
+
 if __name__ == "__main__":
     unittest.main()

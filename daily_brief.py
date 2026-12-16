@@ -1023,6 +1023,16 @@ def _await_relay(host: str, path: str, wait_s: int = 150) -> str:
 
 
 # ------------------------------------------------------------------ main
+def with_deadline(fn, minutes: float):
+    """(fn(), False), or (None, True) when fn is still running after minutes. A crawl blocked inside a
+    network read never sees the stop flag, so the run waits for it in a thread instead of forever."""
+    box = {}
+    t = threading.Thread(target=lambda: box.__setitem__("r", fn()), daemon=True)
+    t.start()
+    t.join(minutes * 60)
+    return (None, True) if t.is_alive() else (box.get("r"), False)
+
+
 def run(args) -> int:
     cfg = load_config()
     if args.install:
@@ -1054,9 +1064,18 @@ def run(args) -> int:
     history = load_history()
     log(f"calendar: {len(cal.events)} events, sources ok {cal.ok}, failed {list(cal.failed)}")
 
-    research = None
+    research, hung = None, False
     if cfg.get("research", {}).get("enabled", True) and not args.no_research:
-        research = run_research(cfg, cal, gap_since(history, now_et.date()))
+        rc = cfg.get("research", {})
+        limit = float(rc.get("deadline_minutes", float(rc.get("max_minutes", 45))
+                                + float(cfg.get("movers", {}).get("max_minutes", 25)) + 20))
+        research, hung = with_deadline(lambda: run_research(cfg, cal, gap_since(history, now_et.date())), limit)
+        if hung:
+            log(f"research did not finish within {limit:g} minutes; sending the calendar without it")
+            research = {"ran": False, "articles": [], "blocked": [], "failed": [], "digest": None, "movers": None,
+                        "results_comment": None, "models": "", "minutes": round(limit, 1), "since": "",
+                        "error": f"The research did not finish within {limit:g} minutes (a site or the language "
+                                 "model stopped answering), so this mail has the calendar only."}
         log(f"research: ran={research['ran']} articles={len(research['articles'])} "
             f"movers={len((research.get('movers') or {}).get('highlights', []))} "
             f"blocked={[b['site'] for b in research['blocked']]} error={research['error']!r}")
@@ -1075,6 +1094,8 @@ def run(args) -> int:
     state["last_blocked"] = sorted({b["site"] for b in (research or {}).get("blocked", []) if b["site"]})
     save_state(state)
     save_history(history, history_entry(now_et.date(), research), now_et.date())
+    if hung:
+        os._exit(0)                                    # the stuck research thread must not keep the run (and its lock) alive
     return 0
 
 
