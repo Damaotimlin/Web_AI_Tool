@@ -270,6 +270,22 @@ class Numbers(unittest.TestCase):
                          ["Average Hourly Earnings m/m", "Average Hourly Earnings y/y"])
 
 
+class NetworkCaps(unittest.TestCase):
+    def test_hung_call_returns_fallback(self):
+        import threading as th
+        gate = th.Event()
+        capped = db.time_capped(lambda url: gate.wait(), 0.2, "site crawl", list)
+        self.assertEqual(capped("https://slow.example"), [])
+        gate.set()
+
+    def test_fast_call_and_errors_pass_through(self):
+        self.assertEqual(db.time_capped(lambda u: [u], 5, "x", list)("a"), ["a"])
+        def boom(u):
+            raise ValueError("bad")
+        with self.assertRaises(ValueError):
+            db.time_capped(boom, 5, "x", list)("a")
+
+
 class MinorAndMovers(unittest.TestCase):
     def test_minor_rows_go_to_the_end_merged(self):
         today = D(2026, 12, 11)

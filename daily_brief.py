@@ -422,6 +422,7 @@ def run_research(cfg: dict, cal: ec.Calendar, since: dt.date | None = None) -> d
         import prompts
         app.set_provider_base(base)
         app.set_interactive_resolve(False)           # nobody is there to solve a human check: record it instead
+        cap_network_calls(app, rc)
         app.save_sites = lambda *_a, **_k: None      # leave the UI's saved site list alone
         app._research_results = []
         model = rc.get("model", "auto")
@@ -1020,6 +1021,43 @@ def _await_relay(host: str, path: str, wait_s: int = 150) -> str:
         if r.returncode == 1:
             return f"delivered through {host}"
     return f"queued on {host} (not delivered within {wait_s}s; the notify service retries every minute)"
+
+
+# ------------------------------------------------------------------ network caps
+def time_capped(fn, seconds: float, what: str, fallback):
+    """fn, but a call still running after seconds is abandoned (left in a daemon thread) and fallback()
+    is returned. requests' timeout only bounds the gap between bytes, so a server that keeps a
+    connection open and trickles data (reuters.com, Dec 15 and 16) can block a call for hours."""
+    def capped(*a, **k):
+        box = {}
+        def target():
+            try:
+                box["r"] = fn(*a, **k)
+            except BaseException as e:              # noqa: BLE001 - handed back to the caller below
+                box["e"] = e
+        t = threading.Thread(target=target, daemon=True)
+        t.start()
+        t.join(seconds)
+        if t.is_alive():
+            log(f"  {what} {str(a[0])[:80] if a else ''} gave up after {seconds:.0f}s (no complete answer)")
+            return fallback()
+        if "e" in box:
+            raise box["e"]
+        return box.get("r")
+    capped.__wrapped__ = fn
+    return capped
+
+
+def cap_network_calls(app, rc: dict) -> None:
+    """Wall-clock caps on the pipeline's site crawls and article fetches (once per process)."""
+    if getattr(app, "_brief_capped", False):
+        return
+    site_s = float(rc.get("site_seconds", 240))
+    page_s = float(rc.get("page_seconds", 90))
+    app.crawl_site_deep = time_capped(app.crawl_site_deep, site_s, "site crawl", list)
+    app.crawl_site_links = time_capped(app.crawl_site_links, site_s, "site crawl", list)
+    app.fetch_url = time_capped(app.fetch_url, page_s, "page fetch", str)
+    app._brief_capped = True
 
 
 # ------------------------------------------------------------------ main
